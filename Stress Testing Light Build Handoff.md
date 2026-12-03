@@ -33,7 +33,7 @@ The tool answers one question fast: what happens to commercial portfolio losses 
 | Scope | Commercial loans, nine quarterly periods, expected loss only | Matches the scenario horizon; no loss distribution or capital measures |
 | Scenario source | Moody's Scenario Studio macro paths | Already licensed; gives macro paths only, not credit metrics |
 | Rating inputs | 20-point obligor rating mapped to PD; 13-point LGD grade mapped to LGD % | Existing scales, used as they are |
-| PD type | Point-in-time | Current PDs already reflect today's conditions, so only the change in macro conditions is applied |
+| PD type | Point-in-time assumed, to be confirmed | Not yet confirmed. The EC framework appears to treat Master Scale PDs as through-the-cycle. The engine supports both through a pd\_type setting, and the 2008 back-test decides; see the method section |
 | How stress moves PD | Probit shift: add one number (delta) to each loan's PD in z-score space | One number per segment and quarter handles strong and weak credits correctly; PDs stay below 100% |
 | How stress moves LGD | Additive shift in percentage points, capped at 100% | A multiplier breaks the cap on high LGD grades |
 | Calibration target | Internal default and loss history back to 2006 | Covers the 2008 to 2010 downturn; independent of the approved models |
@@ -108,6 +108,37 @@ Loss_{i,h} = S_{i,h} \cdot PD^{stress}_{i,h} \cdot LGD^{stress}_{i,h} \cdot EAD_
 ```
 
 The baseline uses the same formulas with delta and the LGD shift set to zero. Stressed minus baseline is the incremental loss.
+
+### If the PDs are through-the-cycle
+
+Steps 3 and 4 above assume point-in-time PDs. If the Master Scale PDs are through-the-cycle, two things change, and both come from the segment's own history, so no outside correlation estimate is needed.
+
+Let s be the standard deviation of the segment's historical delta over the included quarters. The scaling factor is:
+
+```latex
+k_s = \sqrt{1 + s_s^2}
+```
+
+The scenario input becomes the deviation from the long-run average, not the change from today, and the loan's z-score is scaled before the shift:
+
+```latex
+\delta_{s,h} = \beta_s \cdot sign_s \cdot (m^{scen}_{s,h} - \bar{m}_s), \qquad PD^{stress}_{i,h} = \Phi\big(k_s\,\Phi^{-1}(PD_i) + \delta_{s(i),h}\big)
+```
+
+The baseline uses the same formula with the baseline macro path. Why this works: in the Vasicek model the long-run PD is converted to a conditional PD by dividing its z-score by the square root of one minus the asset correlation, and the spread of delta over time reveals that correlation. The implied value is:
+
+```latex
+\rho_s = \frac{s_s^2}{1 + s_s^2}
+```
+
+With point-in-time PDs the scaling cancels, because both today's PD and the stressed PD are already conditional. That is why the pure shift is exact in that case.
+
+| Setting | Scaling of the loan's z-score | Scenario input | Test value: PD 1%, delta 0.40, s 0.30 |
+| --- | --- | --- | --- |
+| `pd_type: pit` | None | Change from today's level | Stressed PD 2.70% |
+| `pd_type: ttc` | Multiply by k = 1.044 | Deviation from long-run average | Stressed PD 2.12%; PD at average conditions 0.76% |
+
+Many rating systems sit between the two. Run the 2008 back-test under both settings and use the one that lands closer to realized losses by segment. If neither is clearly better, report both as a range.
 
 ### Units and conversions
 
@@ -378,6 +409,16 @@ guardrails:
   holdout_episode: "Rate shock 2022-23"
 ```
 
+Add `pd_type: pit` or `pd_type: ttc` at the top level of the config; it selects between the two application formulas in the method section.
+
+Segment rules are filters, written like a SQL WHERE clause or a pandas query. They are checked top to bottom and a loan goes to the first rule it matches, so the most specific rules go first and the last rule is a catch-all such as `where: "True"`. The harness reports exposure and default counts per segment, anything left unassigned, and any rule that matches nothing.
+
+For long groupings, such as mapping NAICS codes to cyclicality buckets, a rule can point at a lookup file instead:
+
+```yaml
+    - {segment_from: lookups/naics3_to_cyclicality.csv, key: naics_3, where: "not cre_flag"}
+```
+
 ### What `run_experiment(config)` does
 
 1. Load `fct_cell_quarter` from cache and assign each cell a segment by the first matching rule. Report exposure left unassigned.
@@ -544,6 +585,23 @@ With about 80 quarters and two real downturns, a wide search will find variables
 - Prefer the simpler row when two are close: one variable over two, a Fed scenario variable over a bridged one, a shorter lag over a longer one.
 - A variable that wins for one segment by a small margin and has no economic story loses to the runner-up that does.
 
+### Deciding whether a segment is too thin
+
+A segment is thin if it fails any of these. Thresholds are starting points to agree with the team and model risk.
+
+| Test | How | Thin when |
+| --- | --- | --- |
+| Counts | Defaults since 2006 and in 2008 to 2010; share of rolling windows with zero defaults | Under 30 in total, under 10 in the downturn, or more than a quarter of windows empty |
+| Signal against noise | Sampling noise of the rolling default rate is about the square root of p(1 - p)/n. Compare with the rise in the rate during the downturn | The rise is less than three times the noise |
+| Precision of beta | Resample obligors with replacement, refit beta a few hundred times | The middle 90% of betas spans more than plus or minus 50% of the estimate |
+| Concentration | Share of defaults and exposure from the five largest obligors | They account for most of either |
+
+Remedies, in order of preference: merge with the neighbor that shares its driver and has the most similar delta path; keep it separate for reporting but blend its beta with the parent segment's, weighted by precision; or fit on average point-in-time PD instead of realized defaults.
+
+### Reporting uncertainty
+
+Each scenario is one deterministic run; there is no simulation of individual defaults. To show how firm the answer is, rerun the loss calculation once for each bootstrapped set of betas and gammas and report the central estimate with a 90% range. Tail losses at a confidence level belong to the EC framework, not this tool.
+
 ## Comparing to the internal Fed stress test results
 
 The approved stress models give an independent read on how hard each scenario hits each segment. The comparison runs their scenarios through this tool and lines the two answers up. It is a check, never an input to the fit.
@@ -583,6 +641,20 @@ The tolerance is a placeholder to agree with model risk.
 ### Outputs
 
 One table per cycle with a row per segment and scenario: stress test shift, this tool's shift, ratio, both incremental loss rates, peak quarter for each, and the reading. `fedcheck.py` writes it to `stl_fed_check` and the three charts listed under visuals.
+
+## Cross-check against the EC framework
+
+The EC team runs a Vasicek model with an asset correlation and a historical systematic factor for each of its segments. This tool keeps its own segments and its own fit, so those are a second check, not an input.
+
+| Check | How | What agreement means |
+| --- | --- | --- |
+| Correlation | Compare the correlation implied by this tool's history, s squared over one plus s squared, with the EC value for comparable segments | Both frameworks see the same sensitivity to the cycle |
+| Cycle | Correlate this tool's historical delta series with the EC systematic factor for comparable segments | Both are measuring the same downturns at the same times |
+| Worst year | Run the peak historical delta for each segment as a scenario and compare with an EC run at its historical peak factor | A "repeat of the worst observed year" gives similar losses in both |
+
+Two cautions. The EC correlations are reported to be calibrated on migration to substandard, not on default, which tends to give higher values; expect this tool's implied correlations to be lower. And the EC segments will not line up exactly with the schemes tested here, so compare only where the overlap is clear.
+
+Using the EC series directly was considered and set aside, because it would tie segmentation to the EC segments and remove the ability to test other splits.
 
 ## Visuals to build
 
@@ -625,7 +697,7 @@ Eleven milestones in order. Each has a done-when that can be checked without jud
 7. **Segment harness.** `segments.py`, `01_segments.ipynb`, charts 1, 7 and 8. *Done when:* schemes A, B and C run from config files with no code change between them.
 8. **Variable harness.** `guardrails.py`, `experiment.py`, the results table, `02_variables.ipynb`, charts 2 to 6 and 9. *Done when:* a grid over two schemes writes rows to `stl_results` with pass or fail and a reason.
 9. **Scenario run.** `scenario.py`, `03_scenario.ipynb`, charts 10 to 13, `export_excel.py`. *Done when:* a Scenario Studio path produces losses by segment and quarter, and the exported workbook matches the engine to the dollar.
-10. **Back-test and Fed check.** The 2008 back-test with chart 14; then `fct_fed_stress_loan_quarter`, `fedcheck.py`, `04_fed_check.ipynb`, charts 15 to 17. *Done when:* every segment has a back-test result and a Fed check reading for each cycle, with the ID match rate reported.
+10. **Back-test and Fed check.** The 2008 back-test with chart 14, run under both PD-type settings; then `fct_fed_stress_loan_quarter`, `fedcheck.py`, `04_fed_check.ipynb`, charts 15 to 17. *Done when:* every segment has a back-test result and a Fed check reading for each cycle, with the ID match rate reported.
 11. **Freeze and document.** Copy the chosen scheme to the seed, tag the config, and write a short method note for model risk from this document and the results table. *Done when:* a scenario run on the frozen config reproduces from a clean checkout.
 
 Milestones 2 and 3 can run in parallel with 4 and 5. The first useful result, a real beta for the coarse scheme, arrives at milestone 8.
@@ -650,6 +722,12 @@ These change the numbers or the design. The first four are carried over from ear
 - [ ] How are acquired portfolios identified, and should they be in the fit?
 - [ ] Is realized LGD available by default, and how long is the typical workout lag?
 - [ ] Which segmentation attributes exist back to 2006: NAICS, property type, owner-occupied flag, leveraged flag, size?
+
+**PD type and the EC framework**
+
+- [ ] Are the Master Scale PDs through-the-cycle or point-in-time, and how quickly do ratings move with the cycle in practice?
+- [ ] Is a default-based asset correlation available from the EC team, or only one based on migration to substandard?
+- [ ] Can the EC systematic factor series be shared by segment for the cross-check?
 
 **Macro and market data**
 
